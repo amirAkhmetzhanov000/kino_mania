@@ -5,7 +5,7 @@ import pydantic
 import openai
 from openai import OpenAI
 
-from models import Recommendation
+from models import Recommendation, LogMessage
 
 base_films_filename = "films.json"
 INSTRUCTIONS = r"""
@@ -20,6 +20,29 @@ INSTRUCTIONS = r"""
     "picks": [{"film_id": "1", "why":"Потому что главный герой спецагент"}, {"film_id": "2", "why": "Потому что действие фильма происходит на шпионской базе"}]
 }
 """  # noqa: E501
+
+
+def log_call(
+    model,
+    movie_ids,
+    query,
+    outcome,
+    usage=None,
+    rejected=None,
+):
+    log_message = LogMessage(
+        model=model,
+        request={
+            "query":query,
+            "movie_ids": movie_ids,
+        },
+        outcome=outcome[0],
+        usage=usage,
+        rejected=rejected,
+    )
+    with open("calls.jsonl", "a", encoding="utf-8") as file:
+        file.write(f'{log_message.model_dump_json()}\n')
+    return outcome
 
 def show_valid_movies(
     valid_movie_ids: dict,
@@ -48,6 +71,12 @@ def pick(
     prompt = f'<каталог>{json_films}</каталог> \n <запрос>{query}</запрос>'
     movies_by_id = {film["id"]: film for film in films}
 
+    base_fields = {
+        "model": model,
+        "query": query,
+        "movie_ids": list(movies_by_id.keys()),
+    }
+
     try:
         response = client.chat.completions.parse(
             messages=[
@@ -64,48 +93,100 @@ def pick(
             reasoning_effort="none",
             response_format=Recommendation,
         )
+
         refusal = response.choices[0].message.refusal
         finish_reason = response.choices[0].finish_reason
 
         if refusal or finish_reason == 'content_filter':
-            return ("refusal", [])
+            return log_call(
+                **base_fields,
+                outcome=("refusal", []),
+            )
         elif finish_reason == "length":
-            return ("length", [])
+            return log_call(
+                **base_fields,
+                outcome=("length", []),
+            )
 
         parsed = response.choices[0].message.parsed
         if parsed is None:
-            return ("invalid", [])
+            return log_call(
+                **base_fields,
+                outcome=("invalid", []),
+            )
+        usage = {
+            "completion_tokens": response.usage.completion_tokens,
+            "prompt_tokens": response.usage.prompt_tokens,
+            "total_tokens": response.usage.total_tokens,
+        } if response.usage else None
 
         if parsed.status == "ok":
             valid_movies = {}
 
             for movie in parsed.picks:
                 if movie.film_id not in movies_by_id:
-                    return ("invalid", [])
+                    return log_call(
+                        **base_fields,
+                        outcome=("invalid", []),
+                        usage=usage,
+                        rejected=[
+                            movie.film_id
+                            for movie in parsed.picks
+                            if movie.film_id not in movies_by_id
+                        ]
+                    )
                 else:
                     valid_movies[movie.film_id] = movie.why
 
             if not valid_movies:
-                return ("no_match", [])
+                return log_call(
+                    **base_fields,
+                    outcome=("no_match", []),
+                )
 
             top_3_movies = dict(list(valid_movies.items())[:3])
             show_valid_movies(top_3_movies, movies_by_id)
 
-            return ("ok", list(top_3_movies))
+            return log_call(
+                **base_fields,
+                outcome=("ok", list(top_3_movies)),
+                usage=usage,
+            )
 
         elif parsed.status == "no_match":
-            return ("no_match", [])
+            return log_call(
+                **base_fields,
+                outcome=("no_match", []),
+                usage=usage,
+            )
+
 
     except pydantic.ValidationError:
-        return ("invalid", [])
+        return log_call(
+            **base_fields,
+            outcome=("invalid", [])
+        )
     except openai.LengthFinishReasonError:
-        return ("length", [])
+        return log_call(
+            **base_fields,
+            outcome=("length", [])
+        )
     except openai.ContentFilterFinishReasonError:
-        return ("refusal", [])
+        return log_call(
+            **base_fields,
+            outcome=("refusal", [])
+        )
     except openai.APIStatusError as error:
-        return (f"error_{error.status_code}", [])
+        return log_call(
+            **base_fields,
+            outcome=(f"error_{error.status_code}", [])
+        )
+
     except openai.APIConnectionError:
-        return ("no_connection", [])
+        return log_call(
+            **base_fields,
+            outcome=("no_connection", [])
+        )
 
 
 def main():
@@ -126,7 +207,6 @@ def main():
         query=user_prompt,
         films=base_films_json,
     )
-    print(response)
 
 
 if __name__ == "__main__":

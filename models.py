@@ -12,4 +12,9 @@ class Recommendation(BaseModel):
     reason: str
     picks: list[FilmPick]
 
-
+class LogMessage(BaseModel):
+    model: str
+    request: dict[str, str|list[str|int]]
+    outcome: str
+    usage: dict[str, int] | None = None
+    rejected: None|list[str|int]
