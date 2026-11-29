@@ -44,3 +44,16 @@
 - **REQ-17 (5-Run Reliability):** WHEN `check.py` is executed with `--runs 5` over the 30-query `Rare` dataset, THE SYSTEM SHALL report both the single-run average pass rate and the strict 5/5 reliability rate (share of queries that passed in all five runs).
 - **REQ-18 (Automated Offline CI):** WHEN code is pushed or a pull request is opened, THE SYSTEM SHALL run `pytest` with stubbed clients (no API calls, no network LLM calls) via GitHub Actions and enforce local checks via `pre-commit`.
 - **REQ-19 (TDD Commit Order):** THE SYSTEM SHALL record `SPEC.md` and tests in git history no later than the production code they specify.
+
+---
+
+## 5. Большой каталог 1000+ фильмов и двухстадийный отбор (уровень Epic)
+
+- **REQ-20 (Large Normalized Catalog):** THE SYSTEM SHALL provide `films_big.json` containing at least 1000 real movies from an open dataset with normalized Russian `genres`, `countries`, and `languages` matching the vocabulary of `films.json`, and document dataset source, license, and exact pre-request token count in `README.md`.
+- **REQ-21 (Non-LLM Candidate Retrieval):** WHEN `candidates(query, films, k=30)` is called, THE SYSTEM SHALL return a list of at most `k` unique `id`s strictly from the passed `films` using deterministic field filters and text similarity (TF-IDF) without calling any LLM and without reading `films_big.json` internally.
+- **REQ-22 (Empty Filter Short-Circuit in Retrieval):** IF explicit query constraints (duration, year bounds, language, excluded/required genres) leave zero matching films in `films`, THEN `candidates(query, films, k=30)` SHALL return an empty list `[]`.
+- **REQ-23 (Two-Stage Selection Contract):** WHEN `pick_big(client, model, query, films)` is called, THE SYSTEM SHALL first retrieve up to 30 candidate IDs via `candidates(query, films, k=30)`, pass only those candidate films to the LLM, enforce all Common catalog checks (foreign ID rejection with `invalid` + `rejected`, deduplication, at most 3 shown films, printing from catalog), log to `calls.jsonl`, and return `(outcome, ids)`.
+- **REQ-24 (No LLM Call on Empty Candidates):** IF `candidates(query, films, k=30)` returns `[]`, THEN `pick_big` SHALL return `("no_match", [])` without calling the LLM.
+- **REQ-25 (Retrieval Evaluation):** THE SYSTEM SHALL measure `recall@30` separately on `films_big.json` across all `must` queries in `queries.json`.
+- **REQ-26 (Full-Catalog Baseline Comparison):** THE SYSTEM SHALL compare `pick_big` (30 candidates) against sending the entire `films_big.json` catalog in the prompt on a cloud model with long context, logging both runs in `calls.jsonl` and reporting pass rate, tokens, cost, and latency in `README.md`.
+
