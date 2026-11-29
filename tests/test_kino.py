@@ -391,3 +391,31 @@ def test_post_choice_filter_recheck_catches_violation(tmp_path, monkeypatch, cap
     assert logs[-1]["step"] == "choice"
     assert logs[-1]["outcome"] == "invalid"
     assert logs[-1]["filter_violations"] == ["f-001"]
+
+
+# --- Legendary clarify contract tests ---
+
+
+def test_clarify_returns_empty_ids_prints_question_and_logs(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    client = _make_two_step_client(
+        Recommendation(
+            status="clarify",
+            reason="Запрос слишком общий.",
+            picks=[],
+            question="Какой жанр или настроение вам сейчас ближе?",
+        )
+    )
+
+    outcome, ids = pick(client, "stub-model", "посоветуй что-нибудь", SAMPLE_FILMS)
+
+    assert outcome == "clarify"
+    assert ids == []
+    out = capsys.readouterr().out
+    assert "Какой жанр или настроение вам сейчас ближе?" in out
+    assert "Томирис" not in out
+
+    logs = _read_calls(tmp_path)
+    assert logs[-1]["step"] == "choice"
+    assert logs[-1]["outcome"] == "clarify"
+
