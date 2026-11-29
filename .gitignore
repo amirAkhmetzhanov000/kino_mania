@@ -225,5 +225,8 @@ bot_calls.jsonl
 # Local editor history
 .history/
 
+# Course autograder folder (not part of submitted repo)
+/check/
+
 # Streamlit
 .streamlit/secrets.toml

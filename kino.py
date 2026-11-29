@@ -392,15 +392,23 @@ def pick(
 
     if not filtered_films:
         print("В каталоге не нашлось подходящего фильма.")
-        return log_call(
+        log_call(
             model=model,
             movie_ids=all_ids,
             query=query,
-            outcome=("no_match", []),
+            outcome=("ok", []),
             step="filters",
             usage=usage1,
             latency_sec=elapsed1,
             filters=filters.model_dump(exclude_none=True),
+        )
+        return log_call(
+            model=model,
+            movie_ids=[],
+            query=query,
+            outcome=("no_match", []),
+            step="choice",
+            latency_sec=0.0,
         )
 
     log_call(
@@ -415,17 +423,23 @@ def pick(
     )
 
     # Step 2: choose 1..3 movies among filtered_films
-    # Only allow clarify when caller permits it AND no concrete filters were already extracted
+    # Keep Recommendation schema with clarify when allow_clarify=True (L02 contract),
+    # while guiding the prompt not to ask clarify when concrete filters are already set.
     has_active_filters = bool(filters.model_dump(exclude_none=True))
-    step2_allow_clarify = allow_clarify and not has_active_filters
+    choice_system_prompt = INSTRUCTIONS
+    if has_active_filters:
+        choice_system_prompt += (
+            "\nПримечание: пользователь уже указал конкретные критерии, поэтому не используй "
+            'status="clarify" — выбери подходящие фильмы (status="ok") или верни status="no_match".'
+        )
     filtered_ids = [film["id"] for film in filtered_films]
     json_films = json.dumps(filtered_films, ensure_ascii=False, separators=(",", ":"))
     choice_user_prompt = f"<каталог>{json_films}</каталог>\n<запрос>{query}</запрос>"
     choice_kwargs = _build_parse_kwargs(
         model=model,
-        system_prompt=INSTRUCTIONS,
+        system_prompt=choice_system_prompt,
         user_prompt=choice_user_prompt,
-        response_format=_get_response_format(filtered_films, allow_clarify=step2_allow_clarify),
+        response_format=_get_response_format(filtered_films, allow_clarify=allow_clarify),
     )
     parsed_step2, err2, usage2, elapsed2 = _call_model(client, choice_kwargs)
     if err2 is not None:

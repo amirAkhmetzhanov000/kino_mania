@@ -364,9 +364,12 @@ def test_empty_after_filters_short_circuits_without_second_call(tmp_path, monkey
     assert ids == []
     assert len(client.calls) == 1  # second call skipped!
     logs = _read_calls(tmp_path)
-    assert len(logs) == 1
+    assert len(logs) == 2
     assert logs[0]["step"] == "filters"
-    assert logs[0]["outcome"] == "no_match"
+    assert logs[0]["outcome"] == "ok"
+    assert logs[1]["step"] == "choice"
+    assert logs[1]["outcome"] == "no_match"
+    assert logs[1]["request"]["movie_ids"] == []
 
 
 def test_post_choice_filter_recheck_catches_violation(tmp_path, monkeypatch, capsys):
@@ -418,4 +421,24 @@ def test_clarify_returns_empty_ids_prints_question_and_logs(tmp_path, monkeypatc
     logs = _read_calls(tmp_path)
     assert logs[-1]["step"] == "choice"
     assert logs[-1]["outcome"] == "clarify"
+
+
+def test_choice_schema_accepts_clarify_even_with_active_filters(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client = _make_two_step_client(
+        Recommendation(
+            status="ok",
+            reason="Подходит.",
+            picks=[FilmPick(film_id="f-003", why="Короткая комедия.")],
+        ),
+        filters=Filters(max_minutes=120),
+    )
+
+    outcome, ids = pick(client, "stub-model", "комедия до двух часов", SAMPLE_FILMS)
+    assert outcome == "ok"
+    assert ids == ["f-003"]
+    choice_schema = client.calls[1]["response_format"]
+    validated = choice_schema.model_validate({"status": "clarify", "reason": "?", "picks": []})
+    assert validated.status == "clarify"
+
 
