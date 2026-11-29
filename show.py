@@ -26,9 +26,6 @@ def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> flo
 
 def _summarize_group(records: list[dict]) -> None:
     steps = Counter(rec.get("step") or "single" for rec in records)
-    # Один пользовательский запрос = один вызов step="filters" (или "single" для старых записей Common)
-    user_queries = steps.get("filters", 0) + steps.get("single", 0)
-
     # Итоговые исходы запросов: choice-записи + filters-записи, не перешедшие в choice (no_match/ошибки) + single
     query_outcomes: Counter[str] = Counter()
     call_outcomes: Counter[str] = Counter()
@@ -58,6 +55,8 @@ def _summarize_group(records: list[dict]) -> None:
         total_latency += float(rec.get("latency_sec") or 0.0)
         rejected_count += len(rec.get("rejected") or [])
         filter_violations_count += len(rec.get("filter_violations") or [])
+
+    user_queries = sum(query_outcomes.values())
 
     n_calls = len(records)
     print(

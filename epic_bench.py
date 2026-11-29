@@ -122,61 +122,102 @@ def _read_new_records(start_offset: int) -> list[dict[str, Any]]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
-def run_mode(
-    mode_label: str,
+def _call_with_429_retry(
     picker_fn,
+    client: Any,
+    model: str,
+    query: str,
+    films: list[dict[str, Any]],
+    label: str,
+) -> tuple[str, list[Any], list[dict[str, Any]]]:
+    outcome, ids = "error_429", []
+    new_recs: list[dict[str, Any]] = []
+    for attempt in range(4):
+        offset = LOG_FILE.stat().st_size if LOG_FILE.exists() else 0
+        with redirect_stdout(io.StringIO()):
+            outcome, ids = picker_fn(client, model, query, films)
+        new_recs = _read_new_records(offset)
+        if outcome != "error_429":
+            break
+        if LOG_FILE.exists():
+            with LOG_FILE.open("r+", encoding="utf-8") as fh:
+                fh.truncate(offset)
+        wait_s = 25 * (attempt + 1)
+        print(f"    [429 rate limit on {label}, retrying in {wait_s}s...]", flush=True)
+        time.sleep(wait_s)
+    return outcome, ids, new_recs
+
+
+def run_paired_comparison(
     client: Any,
     model: str,
     queries: list[dict[str, Any]],
     films: list[dict[str, Any]],
-) -> dict[str, Any]:
-    passed = 0
-    total = 0
-    prompt_tokens = 0
-    completion_tokens = 0
-    cost_usd = 0.0
-    t0 = time.perf_counter()
+    delay_sec: float = 0.0,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    stats = {
+        "big": {"mode": "30 кандидатов (pick_big)", "passed": 0, "total": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0, "elapsed_sec": 0.0},
+        "full": {"mode": "Весь каталог в промпте", "passed": 0, "total": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0, "elapsed_sec": 0.0},
+    }
 
-    print(f"\n=== {mode_label} | модель={model} | запросов={len(queries)} ===")
+    print(f"\n=== Попарное сравнение Epic | модель={model} | запросов={len(queries)} ===", flush=True)
     for idx, item in enumerate(queries, start=1):
         query = item["query"]
         expect = item.get("expect")
-        offset = LOG_FILE.stat().st_size if LOG_FILE.exists() else 0
-        with redirect_stdout(io.StringIO()):
-            outcome, ids = picker_fn(client, model, query, films)
 
-        for rec in _read_new_records(offset):
-            u = rec.get("usage") or {}
-            p = int(u.get("prompt_tokens", 0))
-            c = int(u.get("completion_tokens", 0))
-            prompt_tokens += p
-            completion_tokens += c
-            cost_usd += estimate_cost(model, p, c)
+        t1 = time.perf_counter()
+        out_big, ids_big, recs_big = _call_with_429_retry(
+            pick_big, client, model, query, films, f"pick_big #{idx}"
+        )
+        dt_big = time.perf_counter() - t1
 
-        tag = ""
-        if expect is not None:
-            total += 1
-            ok = evaluate_expectation(outcome, ids, expect)
-            if ok:
-                passed += 1
-                tag = " [PASS]"
-            else:
-                tag = f" [FAIL, expect={expect}]"
-        print(f"  [{idx:02d}/{len(queries)}] {query} -> {outcome}, {ids}{tag}")
+        if out_big == "error_429":
+            print(f"  [{idx:02d}/{len(queries)}] Достигнут лимит квоты API (429), завершаем сравнение на {idx - 1} запросах.", flush=True)
+            break
 
-    elapsed = time.perf_counter() - t0
-    rate = (passed / total * 100) if total else 0.0
-    return {
-        "mode": mode_label,
-        "passed": passed,
-        "total": total,
-        "pass_rate": rate,
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-        "cost_usd": cost_usd,
-        "elapsed_sec": elapsed,
-    }
+        t2 = time.perf_counter()
+        out_full, ids_full, recs_full = _call_with_429_retry(
+            pick_full_catalog, client, model, query, films, f"full #{idx}"
+        )
+        dt_full = time.perf_counter() - t2
+
+        if out_full == "error_429":
+            print(f"  [{idx:02d}/{len(queries)}] Достигнут лимит квоты API (429) на полном каталоге, завершаем сравнение на {idx - 1} запросах.", flush=True)
+            break
+
+        for key, out, ids, recs, dt in (
+            ("big", out_big, ids_big, recs_big, dt_big),
+            ("full", out_full, ids_full, recs_full, dt_full),
+        ):
+            s = stats[key]
+            s["elapsed_sec"] += dt
+            for rec in recs:
+                u = rec.get("usage") or {}
+                p = int(u.get("prompt_tokens", 0))
+                c = int(u.get("completion_tokens", 0))
+                s["prompt_tokens"] += p
+                s["completion_tokens"] += c
+                s["cost_usd"] += estimate_cost(model, p, c)
+            if expect is not None:
+                s["total"] += 1
+                if evaluate_expectation(out, ids, expect):
+                    s["passed"] += 1
+
+        ok_b = evaluate_expectation(out_big, ids_big, expect) if expect is not None else None
+        ok_f = evaluate_expectation(out_full, ids_full, expect) if expect is not None else None
+        print(
+            f"  [{idx:02d}/{len(queries)}] {query}\n"
+            f"     30 cand: {out_big} {ids_big} [{'PASS' if ok_b else 'FAIL'}] ({dt_big:.1f}s)\n"
+            f"     full   : {out_full} {ids_full} [{'PASS' if ok_f else 'FAIL'}] ({dt_full:.1f}s)",
+            flush=True,
+        )
+        if delay_sec > 0 and idx < len(queries):
+            time.sleep(delay_sec)
+
+    for s in stats.values():
+        s["total_tokens"] = s["prompt_tokens"] + s["completion_tokens"]
+        s["pass_rate"] = (s["passed"] / s["total"] * 100) if s["total"] else 0.0
+    return stats["big"], stats["full"]
 
 
 def main() -> None:
@@ -189,6 +230,7 @@ def main() -> None:
     parser.add_argument("--k", type=int, default=30)
     parser.add_argument("--model", default=None, help="Облачная модель (по умолчанию из .env MODEL)")
     parser.add_argument("--limit", type=int, default=0, help="Ограничить число запросов (0 = все)")
+    parser.add_argument("--full-delay", type=float, default=0.0, help="Пауза (с) между полными запросами")
     parser.add_argument(
         "--recall-only",
         action="store_true",
@@ -221,8 +263,9 @@ def main() -> None:
         return
 
     client, model = create_client(model_override=args.model)
-    res_big = run_mode("30 кандидатов (pick_big)", pick_big, client, model, queries, films)
-    res_full = run_mode("Весь каталог в промпте", pick_full_catalog, client, model, queries, films)
+    res_big, res_full = run_paired_comparison(
+        client, model, queries, films, delay_sec=args.full_delay
+    )
 
     print("\n### Сравнение Epic (таблица для README)")
     print("| Вариант | Доля пройденных | Входные токены | Всего токенов | Цена ($) | Время (с) |")
