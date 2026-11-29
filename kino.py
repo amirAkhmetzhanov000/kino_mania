@@ -169,16 +169,12 @@ def show_valid_movies(
     valid_movie_ids: dict,
     movies_by_id: dict,
 ):
-    for film_id, why in valid_movie_ids.items():
+    for idx, (film_id, why) in enumerate(valid_movie_ids.items(), start=1):
         movie_info = movies_by_id[film_id]
         print(
-            f"""
-                Title: {movie_info["title"]},
-                Year: {movie_info["year"]},
-                Minutes: {movie_info["minutes"]},
-                Description: {movie_info["description"]},
-                Why: {why}
-            """
+            f"{idx}. {movie_info['title']} ({movie_info['year']}, {movie_info['minutes']} мин)\n"
+            f"Описание: {movie_info['description']}\n"
+            f"Почему подходит: {why}\n"
         )
 
 
