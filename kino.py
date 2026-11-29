@@ -39,17 +39,24 @@ INSTRUCTIONS = r"""Выбери 1-3 film_id из <каталог> по <запр
 Пример: {"status":"ok","reason":"Подходит.","picks":[{"film_id":"f-014","why":"Фантастика без космоса."}],"question":null}"""
 
 
-def _get_response_format(films: list[dict]):
-    if films and isinstance(films[0].get("id"), int):
-        int_pick = create_model("IntFilmPick", film_id=(int, ...), why=(str, ...))
-        return create_model(
-            "IntRecommendation",
-            status=(Literal["ok", "no_match", "clarify"], ...),
-            reason=(str, ...),
-            picks=(list[int_pick], ...),
-            question=(str | None, None),
-        )
-    return Recommendation
+def _get_response_format(films: list[dict], allow_clarify: bool = True):
+    status_type = Literal["ok", "no_match", "clarify"] if allow_clarify else Literal["ok", "no_match"]
+    is_int_id = bool(films and isinstance(films[0].get("id"), int))
+    if not is_int_id and allow_clarify:
+        return Recommendation
+    pick_type = (
+        create_model("IntFilmPick", film_id=(int, ...), why=(str, ...))
+        if is_int_id
+        else create_model("StrFilmPick", film_id=(str, ...), why=(str, ...))
+    )
+    model_name = "IntRecommendation" if is_int_id else "StrictRecommendation"
+    return create_model(
+        model_name,
+        status=(status_type, ...),
+        reason=(str, ...),
+        picks=(list[pick_type], ...),
+        question=(str | None, None),
+    )
 
 
 def _extract_usage(response: Any) -> dict[str, int] | None:
@@ -329,6 +336,8 @@ def pick(
     model: str,
     query: str,
     films: list[dict],
+    *,
+    allow_clarify: bool = True,
 ) -> tuple[str, list[Any]]:
     movies_by_id = {film["id"]: film for film in films}
     all_ids = list(movies_by_id.keys())
@@ -403,6 +412,9 @@ def pick(
     )
 
     # Step 2: choose 1..3 movies among filtered_films
+    # Only allow clarify when caller permits it AND no concrete filters were already extracted
+    has_active_filters = bool(filters.model_dump(exclude_none=True))
+    step2_allow_clarify = allow_clarify and not has_active_filters
     filtered_ids = [film["id"] for film in filtered_films]
     json_films = json.dumps(filtered_films, ensure_ascii=False, separators=(",", ":"))
     choice_user_prompt = f"<каталог>{json_films}</каталог>\n<запрос>{query}</запрос>"
@@ -410,7 +422,7 @@ def pick(
         model=model,
         system_prompt=INSTRUCTIONS,
         user_prompt=choice_user_prompt,
-        response_format=_get_response_format(filtered_films),
+        response_format=_get_response_format(filtered_films, allow_clarify=step2_allow_clarify),
     )
     parsed_step2, err2, usage2, elapsed2 = _call_model(client, choice_kwargs)
     if err2 is not None:

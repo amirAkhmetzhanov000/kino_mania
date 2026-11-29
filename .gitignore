@@ -219,6 +219,9 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+# Live bot chat logs (kept separate from benchmark calls.jsonl)
+bot_calls.jsonl
+
 # Local editor history
 .history/
 

@@ -2,10 +2,13 @@ import asyncio
 import os
 import sys
 
+from pathlib import Path
+
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+import kino
 from dialog import DialogSession
 from kino import base_films_filename, create_client, load_films
 
@@ -32,6 +35,9 @@ def main() -> None:
             "Создайте бота в @BotFather и добавьте TELEGRAM_BOT_TOKEN=... в локальный файл .env."
         )
         sys.exit(1)
+
+    # Keep live Telegram chat logs separate from the benchmark calls.jsonl
+    kino.LOG_FILE = Path("bot_calls.jsonl")
 
     films = load_films(base_films_filename)
     client, model = create_client()

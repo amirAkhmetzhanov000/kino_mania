@@ -125,11 +125,14 @@ class DialogSession:
         model: str,
         query: str,
         candidate_films: list[dict[str, Any]],
+        *,
+        allow_clarify: bool = True,
     ) -> tuple[str, list[Any], str]:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            outcome, ids = pick(client, model, query, candidate_films)
-        return outcome, ids, buf.getvalue().strip()
+            outcome, ids = pick(client, model, query, candidate_films, allow_clarify=allow_clarify)
+        clean_out = buf.getvalue().replace("**", "").strip()
+        return outcome, ids, clean_out
 
     def handle_message(self, client: Any, model: str, text: str) -> DialogReply:
         raw = text.strip()
@@ -157,7 +160,9 @@ class DialogSession:
                     ids=[],
                     text="Новых фильмов в каталоге больше не осталось. Отправьте /reset, чтобы начать заново.",
                 )
-            outcome, ids, output = self._run_pick(client, model, self.last_query, remaining_films)
+            outcome, ids, output = self._run_pick(
+                client, model, self.last_query, remaining_films, allow_clarify=False
+            )
             if outcome == "ok":
                 self.shown_ids.update(ids)
                 return DialogReply(outcome="ok", ids=ids, text=output)
@@ -195,6 +200,7 @@ class DialogSession:
             )
 
         # 3. Combine with pending clarification query if waiting for user answer
+        was_clarifying = self.pending_query is not None
         if self.pending_query is not None:
             effective_query = f"{self.pending_query}. Уточнение: {raw}"
             self.pending_query = None
@@ -209,7 +215,14 @@ class DialogSession:
                 text="Все фильмы каталога уже исключены. Отправьте /reset, чтобы сбросить диалог.",
             )
 
-        outcome, ids, output = self._run_pick(client, model, effective_query, available_films)
+        # Enforce at most ONE clarifying question per query
+        outcome, ids, output = self._run_pick(
+            client,
+            model,
+            effective_query,
+            available_films,
+            allow_clarify=not was_clarifying,
+        )
 
         if outcome == "clarify":
             self.pending_query = effective_query

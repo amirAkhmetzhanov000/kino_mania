@@ -174,3 +174,42 @@ def test_reset_clears_all_session_state():
     assert session.excluded_ids == set()
     assert session.pending_query is None
     assert session.last_query is None
+
+
+def test_clarify_never_loops_more_than_once(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client = FakeClient(
+        [
+            _resp(Filters()),
+            _resp(
+                Recommendation(
+                    status="clarify",
+                    reason="Слишком общий запрос.",
+                    picks=[],
+                    question="Какой **жанр** вам интересен?",
+                )
+            ),
+            _resp(Filters()),
+            _resp(
+                Recommendation(
+                    status="ok",
+                    reason="Подобрал фантастику.",
+                    picks=[FilmPick(film_id="f-002", why="Культовая фантастика.")],
+                )
+            ),
+        ]
+    )
+    session = DialogSession(films=SAMPLE_FILMS)
+
+    r1 = session.handle_message(client, "stub-model", "посоветуй что-нибудь")
+    assert r1.outcome == "clarify"
+    assert "**" not in r1.text  # Markdown asterisks stripped for plain Telegram text
+
+    r2 = session.handle_message(client, "stub-model", "киберпанк")
+    assert r2.outcome == "ok"
+    assert r2.ids == ["f-002"]
+    # Verify schema sent on follow-up choice call forbids 'clarify'
+    followup_schema = client.calls[3]["response_format"]
+    status_schema = followup_schema.model_json_schema()["properties"]["status"]
+    assert "clarify" not in status_schema.get("enum", [])
+
