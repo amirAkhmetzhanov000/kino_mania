@@ -1,8 +1,11 @@
 import argparse
 import json
+import math
 import os
+import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Literal
 
@@ -445,6 +448,315 @@ def pick(
         sent_ids=filtered_ids,
         usage=usage2,
         elapsed=elapsed2,
+    )
+
+
+# --- Epic: non-LLM candidate retrieval (candidates) and two-stage pick_big ---
+
+_KZ_TO_RU_HINTS: dict[str, str] = {
+    "қазақша": "казахский",
+    "қазақстанда": "казахстан",
+    "қазақстандық": "казахстан",
+    "тарихи": "история исторический",
+    "отбасылық": "семейный",
+    "қысқа": "короткий",
+}
+
+_GENRE_PATTERNS: list[tuple[str, str]] = [
+    (r"фантастик[а-я]*", "фантастика"),
+    (r"фэнтез[а-я]*", "фэнтези"),
+    (r"ужас[а-я]*", "ужасы"),
+    (r"триллер[а-я]*", "триллер"),
+    (r"детектив[а-я]*", "детектив"),
+    (r"криминал[а-я]*", "криминал"),
+    (r"боевик[а-я]*", "боевик"),
+    (r"приключен[а-я]*", "приключения"),
+    (r"комеди[а-я]*", "комедия"),
+    (r"мелодрам[а-я]*", "мелодрама"),
+    (r"(?<!мело)драм[а-я]*", "драма"),
+    (r"истори[а-я]*", "история"),
+    (r"биограф[а-я]*", "биография"),
+    (r"музыкал[а-я]*", "музыка"),
+    (r"документал[а-я]*", "документальный"),
+    (r"вестерн[а-я]*", "вестерн"),
+]
+
+_LANG_PATTERNS: list[tuple[str, str]] = [
+    (r"казахск[а-я]*", "казахский"),
+    (r"қазақша", "казахский"),
+    (r"русск[а-я]*", "русский"),
+    (r"английск[а-я]*", "английский"),
+    (r"французск[а-я]*", "французский"),
+    (r"японск[а-я]*", "японский"),
+    (r"корейск[а-я]*", "корейский"),
+    (r"итальянск[а-я]*", "итальянский"),
+    (r"испанск[а-я]*", "испанский"),
+    (r"немецк[а-я]*", "немецкий"),
+]
+
+_COUNTRY_PATTERNS: list[tuple[str, str]] = [
+    (r"казахстан[а-я]*|қазақстан[а-я]*", "казахстан"),
+    (r"француз[а-я]*|франци[а-я]*", "франция"),
+    (r"япон[а-я]*", "япония"),
+    (r"южнокорей[а-я]*|корей[а-я]*", "южная корея"),
+    (r"американ[а-я]*|\bсша\b", "сша"),
+    (r"британ[а-я]*|великобритан[а-я]*", "великобритания"),
+]
+
+
+def _extract_rule_filters(query: str) -> tuple[Filters, list[str]]:
+    """Deterministically parse explicit hard constraints from query without any LLM."""
+    q = query.lower().replace("ё", "е")
+    max_minutes: int | None = None
+    year_from: int | None = None
+    year_to: int | None = None
+    languages: list[str] = []
+    must_genres: list[str] = []
+    exclude_genres: list[str] = []
+    country_hints: list[str] = []
+
+    # Duration
+    if re.search(r"до\s+двух\s+часов|короче\s+двух\s+часов|екі\s+сағаттан\s+қысқа", q):
+        max_minutes = 120
+    elif re.search(r"до\s+полутора\s+часов", q):
+        max_minutes = 90
+    elif re.search(r"(?:короче|до|меньше)\s+(?:одного\s+)?часа", q):
+        max_minutes = 60
+    else:
+        m_min = re.search(r"(до|короче|меньше|не\s+длиннее)\s+(\d{2,3})\s*мин", q)
+        if m_min:
+            val = int(m_min.group(2))
+            max_minutes = val - 1 if m_min.group(1) in {"короче", "меньше"} else val
+
+    # Years
+    m_dec = re.search(r"\b(19\d0|20\d0)-?(?:х|е)\b", q)
+    if m_dec:
+        decade = int(m_dec.group(1))
+        year_from, year_to = decade, decade + 9
+    else:
+        m_after = re.search(r"после\s+(\d{4})", q)
+        if m_after:
+            year_from = int(m_after.group(1)) + 1
+        m_from = re.search(r"(?:\bс|\bот|начиная\s+с)\s+(\d{4})", q)
+        if m_from:
+            year_from = int(m_from.group(1))
+        m_to = re.search(r"до\s+(\d{4})", q)
+        if m_to:
+            year_to = int(m_to.group(1))
+        if year_from is None and year_to is None:
+            m_exact = re.search(r"\b((?:19|20)\d{2})\s*год", q)
+            if m_exact:
+                y = int(m_exact.group(1))
+                year_from, year_to = y, y
+
+    # Languages (only explicit language expressions)
+    if "қазақша" in q:
+        languages.append("казахский")
+    for m_lang in re.finditer(r"на\s+([а-я]+(?:\s+или\s+[а-я]+)*)(?:\s+язык[а-я]*)?", q):
+        span = m_lang.group(1)
+        for pat, canonical in _LANG_PATTERNS:
+            if re.search(pat, span) and canonical not in languages:
+                languages.append(canonical)
+
+    # Excluded genres ("без комедий", "но не драма", "кроме ужасов")
+    excl_spans: list[str] = []
+    for m_ex in re.finditer(r"(?:без|кроме|но\s+не|не)\s+([а-я\s]{3,30})", q):
+        chunk = m_ex.group(1)
+        excl_spans.append(chunk)
+        for pat, canonical in _GENRE_PATTERNS:
+            if re.search(pat, chunk) and canonical not in exclude_genres:
+                exclude_genres.append(canonical)
+
+    # Required genres (outside exclusion phrases)
+    q_no_excl = q
+    for m_ex in re.finditer(r"(?:без|кроме|но\s+не)\s+[а-я\s]{3,30}", q):
+        q_no_excl = q_no_excl.replace(m_ex.group(0), " ")
+    for pat, canonical in _GENRE_PATTERNS:
+        if re.search(pat, q_no_excl) and canonical not in exclude_genres and canonical not in must_genres:
+            must_genres.append(canonical)
+
+    # Country hints (soft boost)
+    for pat, canonical in _COUNTRY_PATTERNS:
+        if re.search(pat, q) and canonical not in country_hints:
+            country_hints.append(canonical)
+
+    filters = Filters(
+        max_minutes=max_minutes,
+        year_from=year_from,
+        year_to=year_to,
+        languages=languages or None,
+        exclude_genres=exclude_genres or None,
+        must_genres=must_genres or None,
+    )
+    return filters, country_hints
+
+
+def _tokenize_with_ngrams(text: str) -> list[str]:
+    norm = text.lower().replace("ё", "е")
+    words = re.findall(r"[а-яa-z0-9+]{2,}", norm)
+    tokens = list(words)
+    for w in words:
+        if len(w) >= 4:
+            for i in range(len(w) - 3):
+                tokens.append(f"#{w[i:i+4]}")
+    return tokens
+
+
+def candidates(query: str, films: list[dict[str, Any]], k: int = 30) -> list[Any]:
+    """Select up to `k` candidate film IDs from `films` using rules + TF-IDF without calling any LLM."""
+    if not films or k <= 0:
+        return []
+
+    rule_filters, country_hints = _extract_rule_filters(query)
+    pool = apply_filters(films, rule_filters)
+
+    # If must_genres was overly strict (e.g., query mentioned a theme word like 'история' not tagged as genre),
+    # relax only must_genres while keeping hard constraints (year, minutes, languages, exclude_genres) —
+    # UNLESS the user explicitly combined two genres with "и" ("комедия и мелодрама, но не драма") or asked for "документальный".
+    if not pool and rule_filters.must_genres:
+        q_low = query.lower()
+        strict_genre_combo = (
+            len(rule_filters.must_genres) >= 2
+            or "документал" in q_low
+            or (rule_filters.languages is not None and rule_filters.year_from is not None)
+        )
+        if not strict_genre_combo:
+            relaxed = Filters(
+                max_minutes=rule_filters.max_minutes,
+                year_from=rule_filters.year_from,
+                year_to=rule_filters.year_to,
+                languages=rule_filters.languages,
+                exclude_genres=rule_filters.exclude_genres,
+                must_genres=None,
+            )
+            pool = apply_filters(films, relaxed)
+
+    if not pool:
+        return []
+
+    # Expand Kazakh keywords for bilingual matching
+    expanded_query = query.lower().replace("ё", "е")
+    for kz_word, ru_hint in _KZ_TO_RU_HINTS.items():
+        if kz_word in expanded_query:
+            expanded_query += f" {ru_hint}"
+
+    q_tokens = _tokenize_with_ngrams(expanded_query)
+    q_tf = Counter(q_tokens)
+
+    # Build corpus TF & DF over candidate pool
+    doc_tfs: list[Counter[str]] = []
+    df: Counter[str] = Counter()
+    for film in pool:
+        text = " ".join(
+            [
+                str(film.get("title", "")),
+                " ".join(film.get("genres") or []),
+                " ".join(film.get("countries") or []),
+                " ".join(film.get("languages") or []),
+                str(film.get("description", "")),
+            ]
+        )
+        toks = _tokenize_with_ngrams(text)
+        tf = Counter(toks)
+        doc_tfs.append(tf)
+        for tok in tf:
+            df[tok] += 1
+
+    n_docs = len(pool)
+    idf = {tok: math.log((n_docs + 1) / (cnt + 1)) + 1.0 for tok, cnt in df.items()}
+
+    q_vec = {tok: (1.0 + math.log(cnt)) * idf.get(tok, 1.0) for tok, cnt in q_tf.items()}
+    q_norm = math.sqrt(sum(v * v for v in q_vec.values())) or 1.0
+
+    scored: list[tuple[float, int, Any]] = []
+    for idx, (film, tf) in enumerate(zip(pool, doc_tfs)):
+        dot = 0.0
+        d_norm_sq = 0.0
+        for tok, cnt in tf.items():
+            w = (1.0 + math.log(cnt)) * idf[tok]
+            d_norm_sq += w * w
+            if tok in q_vec:
+                dot += w * q_vec[tok]
+        d_norm = math.sqrt(d_norm_sq) or 1.0
+        score = dot / (q_norm * d_norm)
+
+        # Metadata bonuses
+        film_countries = {str(c).strip().lower() for c in (film.get("countries") or [])}
+        if country_hints and any(ch in film_countries for ch in country_hints):
+            score += 0.35
+
+        film_genres = {str(g).strip().lower() for g in (film.get("genres") or [])}
+        if rule_filters.must_genres:
+            overlap = len(set(rule_filters.must_genres) & film_genres)
+            score += 0.15 * overlap
+
+        scored.append((score, -idx, film["id"]))
+
+    scored.sort(reverse=True)
+    result: list[Any] = []
+    seen: set[Any] = set()
+    for _, _, fid in scored:
+        if fid not in seen:
+            seen.add(fid)
+            result.append(fid)
+            if len(result) >= k:
+                break
+    return result
+
+
+def pick_big(
+    client: OpenAI,
+    model: str,
+    query: str,
+    films: list[dict],
+    k: int = 30,
+) -> tuple[str, list[Any]]:
+    """Two-stage Epic picker: retrieve <=k candidates without LLM, then pick with LLM."""
+    movies_by_id = {film["id"]: film for film in films}
+    cand_ids = candidates(query, films, k=k)
+
+    if not cand_ids:
+        print("В каталоге не нашлось подходящего фильма.")
+        return log_call(
+            model=model,
+            movie_ids=[],
+            query=query,
+            outcome=("no_match", []),
+            step="choice",
+            latency_sec=0.0,
+        )
+
+    cand_films = [movies_by_id[fid] for fid in cand_ids if fid in movies_by_id]
+    sent_ids = [film["id"] for film in cand_films]
+    json_films = json.dumps(cand_films, ensure_ascii=False, separators=(",", ":"))
+    choice_user_prompt = f"<каталог>{json_films}</каталог>\n<запрос>{query}</запрос>"
+    choice_kwargs = _build_parse_kwargs(
+        model=model,
+        system_prompt=INSTRUCTIONS,
+        user_prompt=choice_user_prompt,
+        response_format=_get_response_format(cand_films, allow_clarify=False),
+    )
+    parsed, err, usage, elapsed = _call_model(client, choice_kwargs)
+    if err is not None:
+        return log_call(
+            model=model,
+            movie_ids=sent_ids,
+            query=query,
+            outcome=(err, []),
+            step="choice",
+            usage=usage,
+            latency_sec=elapsed,
+        )
+
+    return _validate_and_present_choice(
+        parsed=parsed,
+        filters=Filters(),
+        movies_by_id=movies_by_id,
+        model=model,
+        query=query,
+        sent_ids=sent_ids,
+        usage=usage,
+        elapsed=elapsed,
     )
 
 

@@ -9,6 +9,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "python-telegram-bot>=22.8",
+    "tiktoken>=0.14.0",
 ]
 
 [dependency-groups]
