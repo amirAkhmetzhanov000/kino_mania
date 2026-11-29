@@ -18,9 +18,10 @@ class FilmPick(BaseModel):
 
 
 class Recommendation(BaseModel):
-    status: Literal["ok", "no_match"]
+    status: Literal["ok", "no_match", "clarify"]
     reason: str
     picks: list[FilmPick]
+    question: str | None = None
 
 
 class LogMessage(BaseModel):
