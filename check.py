@@ -58,6 +58,7 @@ def run_model_benchmark(
     total_cost = 0.0
     total_tokens = 0
     run_scores: list[tuple[int, int]] = []
+    per_query_passes: dict[int, int] = {i: 0 for i, q in enumerate(queries) if q.get("expect") is not None}
 
     t_start = time.perf_counter()
 
@@ -97,6 +98,7 @@ def run_model_benchmark(
                 if passed:
                     expected_passed += 1
                     run_passed += 1
+                    per_query_passes[idx - 1] += 1
                 forbid = expect.get("forbid") or []
                 if forbid and any(fid in ids for fid in forbid):
                     condition_violations += 1
@@ -114,6 +116,9 @@ def run_model_benchmark(
 
     elapsed = time.perf_counter() - t_start
     pass_rate = (expected_passed / expected_total * 100) if expected_total else 0.0
+    n_expected_queries = len(per_query_passes)
+    all_runs_passed = sum(1 for c in per_query_passes.values() if c == runs)
+    all_runs_rate = (all_runs_passed / n_expected_queries * 100) if n_expected_queries else 0.0
 
     print("=" * 55)
     print(f"Итоги check.py ({model}, прогонов: {runs}):")
@@ -126,9 +131,14 @@ def run_model_benchmark(
     print(f"  Чужих id поймано проверкой: {foreign_ids_caught}")
     print(f"  Нарушений условий: {condition_violations}")
     print(
-        f"  Запросов с ожиданием пройдено: {expected_passed}/{expected_total} "
+        f"  Средняя доля пройденных в одном прогоне: {expected_passed}/{expected_total} "
         f"({pass_rate:.1f}%)"
     )
+    if runs > 1:
+        print(
+            f"  Прошли во всех {runs} прогонах ({runs}/{runs}): "
+            f"{all_runs_passed}/{n_expected_queries} ({all_runs_rate:.1f}%)"
+        )
     print(f"  Время: {elapsed:.1f} с | Токены: {total_tokens} | Цена: ${total_cost:.6f}\n")
 
     return {
@@ -138,6 +148,9 @@ def run_model_benchmark(
         "expected_passed": expected_passed,
         "expected_total": expected_total,
         "pass_rate": pass_rate,
+        "all_runs_passed": all_runs_passed,
+        "n_expected_queries": n_expected_queries,
+        "all_runs_rate": all_runs_rate,
         "foreign_ids": foreign_ids_caught,
         "condition_violations": condition_violations,
         "elapsed_sec": elapsed,
